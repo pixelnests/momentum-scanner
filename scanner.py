@@ -3,6 +3,14 @@ Erken Momentum Tarayici (Bybit Spot)
 ------------------------------------
 Amac: RSI zaten 80-90'a firlamis, parabolik hale gelmis coin'leri degil,
 tam da o harekete BASLAMADAN hemen once yakalamayi denemek.
+
+Iki tur sinyal uretir:
+  - AL (BUY): erken asama yukselis momentumu tespit edilince
+  - SAT (SELL): daha once AL sinyali verilmis bir coin, asiri alima girip
+    zayiflamaya baslayinca (RSI donuyor veya EMA9 EMA21'in altina kesiyor)
+
+Bu bir OTOMATIK ALIM/SATIM botu DEGIL -- sadece tarama/uyari amacli.
+Manuel karar hala sende.
 """
 
 import os
@@ -15,7 +23,7 @@ import numpy as np
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
-ALERT_COOLDOWN_SEC = 6 * 3600
+ALERT_COOLDOWN_SEC = 6 * 3600  # ayni sembol + ayni yon icin en fazla 6 saatte bir uyar
 
 SETTINGS = {
     "testnet": False,
@@ -26,6 +34,7 @@ SETTINGS = {
     "volume_surge_min": 1.6,
     "rsi_early_min": 50,
     "rsi_early_max": 66,
+    "rsi_overbought": 72,      # SAT sinyali icin asiri alim esigi
     "ema_fast": 9,
     "ema_slow": 21,
     "ema_cross_lookback": 3,
@@ -41,7 +50,8 @@ log = logging.getLogger("MomentumScanner")
 
 session = HTTP(testnet=SETTINGS["testnet"])
 
-_already_alerted = {}
+_last_alert = {}      # (symbol, yon) -> son uyari zamani, spam onlemek icin
+_watchlist = {}        # AL sinyali verilmis semboller -> SAT sinyali icin izleniyor
 
 
 def send_telegram_alert(text):
@@ -57,24 +67,46 @@ def send_telegram_alert(text):
         log.error(f"Telegram gonderim hatasi: {e}")
 
 
-def maybe_alert(hit):
+def _cooldown_ok(symbol, yon):
     now = time.time()
-    last = _already_alerted.get(hit["symbol"], 0)
+    key = (symbol, yon)
+    last = _last_alert.get(key, 0)
     if now - last < ALERT_COOLDOWN_SEC:
-        log.info(f"  ({hit['symbol']} icin cooldown aktif, Telegram tekrar gonderilmedi)")
-        return
-    _already_alerted[hit["symbol"]] = now
+        return False
+    _last_alert[key] = now
+    return True
 
+
+def alert_buy(hit):
+    if not _cooldown_ok(hit["symbol"], "BUY"):
+        log.info(f"  ({hit['symbol']} AL icin cooldown aktif, tekrar gonderilmedi)")
+        return
     text = (
-        f"🚀 *Erken Momentum Sinyali*\n\n"
+        f"📈 *AL SINYALI* (erken momentum)\n\n"
         f"*{hit['symbol']}*  (skor: {hit['score']}/5)\n"
         f"Fiyat: `{hit['price']}`\n"
         f"RSI: {hit['rsi']}  |  Hacim: x{hit['vol_ratio']}\n\n"
         f"Nedenler:\n" + "\n".join(f"- {r}" for r in hit["reasons"]) +
-        f"\n\n_Bu sadece bir tarama sinyalidir, otomatik alim yapilmadi._"
+        f"\n\n_Bu sadece bir tarama sinyalidir, otomatik alim yapilmadi. Karar sana ait._"
     )
     send_telegram_alert(text)
-    log.info(f"Telegram uyarisi gonderildi: {hit['symbol']}")
+    log.info(f"AL uyarisi gonderildi: {hit['symbol']}")
+
+
+def alert_sell(symbol, price, rsi_now, reason):
+    if not _cooldown_ok(symbol, "SELL"):
+        log.info(f"  ({symbol} SAT icin cooldown aktif, tekrar gonderilmedi)")
+        return
+    text = (
+        f"📉 *SAT SINYALI* (momentum zayifliyor)\n\n"
+        f"*{symbol}*\n"
+        f"Fiyat: `{price}`\n"
+        f"RSI: {rsi_now}\n"
+        f"Neden: {reason}\n\n"
+        f"_Bu sadece bir tarama sinyalidir, otomatik satis yapilmadi. Karar sana ait._"
+    )
+    send_telegram_alert(text)
+    log.info(f"SAT uyarisi gonderildi: {symbol}")
 
 
 def get_candidate_symbols():
@@ -119,7 +151,8 @@ def bollinger_width(series, period=20):
     return (upper - lower) / mid
 
 
-def analyze(symbol, df):
+def analyze_buy(symbol, df):
+    """Erken asama yukselis sinyali (AL adayi)."""
     close = df["close"]
     volume = df["volume"]
 
@@ -180,35 +213,75 @@ def analyze(symbol, df):
     return None
 
 
+def check_sell(symbol, df):
+    """Daha once AL sinyali verilmis bir coin icin momentum zayiflama kontrolu."""
+    close = df["close"]
+    r = rsi(close)
+    ema_fast = ema(close, SETTINGS["ema_fast"])
+    ema_slow = ema(close, SETTINGS["ema_slow"])
+
+    if r.isna().iloc[-3:].any():
+        return None
+
+    rsi_now = r.iloc[-1]
+    rsi_prev = r.iloc[-2]
+    current_price = close.iloc[-1]
+
+    # 1) RSI asiri alimdaydi, simdi donuyor (dusuyor)
+    if rsi_prev >= SETTINGS["rsi_overbought"] and rsi_now < rsi_prev:
+        return (current_price, round(rsi_now, 1), f"RSI asiri alimdan donuyor ({rsi_prev:.0f} -> {rsi_now:.0f})")
+
+    # 2) EMA9, EMA21'in altina yeni kesti (trend kaybi)
+    if len(ema_fast) > 2:
+        prev_diff = ema_fast.iloc[-2] - ema_slow.iloc[-2]
+        curr_diff = ema_fast.iloc[-1] - ema_slow.iloc[-1]
+        if prev_diff >= 0 and curr_diff < 0:
+            return (current_price, round(rsi_now, 1), f"EMA{SETTINGS['ema_fast']}/{SETTINGS['ema_slow']} asagi kesti (trend kaybi)")
+
+    return None
+
+
 def scan_once():
     symbols = get_candidate_symbols()
     log.info(f"{len(symbols)} sembol taraniyor...")
-    hits = []
+    buy_hits = []
+
     for symbol in symbols:
         df = get_klines(symbol)
         if df is None:
             continue
-        result = analyze(symbol, df)
+
+        # Daha once AL sinyali verilmis coin'ler icin SAT kontrolu
+        if symbol in _watchlist:
+            sell_result = check_sell(symbol, df)
+            if sell_result:
+                price, rsi_now, reason = sell_result
+                alert_sell(symbol, price, rsi_now, reason)
+                _watchlist.pop(symbol, None)
+
+        result = analyze_buy(symbol, df)
         if result:
-            hits.append(result)
+            buy_hits.append(result)
         time.sleep(0.05)
 
-    hits.sort(key=lambda x: x["score"], reverse=True)
-    if not hits:
-        log.info("Bu turda erken momentum sinyali bulunamadi.")
+    buy_hits.sort(key=lambda x: x["score"], reverse=True)
+
+    if not buy_hits:
+        log.info("Bu turda yeni AL sinyali bulunamadi.")
         return []
 
-    log.info(f"{len(hits)} aday bulundu:")
-    for h in hits:
+    log.info(f"{len(buy_hits)} AL adayi bulundu:")
+    for h in buy_hits:
         log.info(f"  {h['symbol']:<14} skor={h['score']}/5  fiyat={h['price']}  RSI={h['rsi']}  hacim=x{h['vol_ratio']}  | {', '.join(h['reasons'])}")
-        maybe_alert(h)
-    return hits
+        alert_buy(h)
+        _watchlist[h["symbol"]] = time.time()  # SAT sinyali icin izlemeye al
+    return buy_hits
 
 
 def run_loop():
-    log.info("Erken momentum tarayici baslatildi (sadece izleme, emir vermez).")
+    log.info("Erken momentum tarayici baslatildi (AL + SAT sinyalleri, emir vermez).")
     if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
-        send_telegram_alert("✅ Erken momentum tarayici baslatildi. Sinyaller buraya dusecek.")
+        send_telegram_alert("✅ Erken momentum tarayici baslatildi (AL/SAT etiketli). Sinyaller buraya dusecek.")
     while True:
         try:
             scan_once()
